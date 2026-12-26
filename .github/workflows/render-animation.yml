@@ -1,0 +1,118 @@
+name: Render animation
+
+on:
+  workflow_dispatch:
+    inputs:
+      scene_dir:
+        description: Folder with scene.py, voice.mp3 and words.json
+        type: string
+        default: examples/quick-test
+        required: true
+      quality:
+        description: draft 540x960, preview 1080x1920, final 2160x3840 (very slow)
+        type: choice
+        options: [draft, preview, final]
+        default: draft
+        required: true
+
+# Read-only token: the workflow never writes to the repository.
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SCENE_DIR: ${{ inputs.scene_dir }}
+  QUALITY: ${{ inputs.quality }}
+  PYTHONUNBUFFERED: "1"
+  LIBGL_ALWAYS_SOFTWARE: "1"
+  GALLIUM_DRIVER: llvmpipe
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check scene folder
+        run: |
+          mkdir -p logs
+          {
+            [[ "$SCENE_DIR" =~ ^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$ ]] || { echo "Invalid scene_dir"; exit 1; }
+            for f in scene.py voice.mp3 words.json; do
+              [ -s "$SCENE_DIR/$f" ] || { echo "Missing or empty: $SCENE_DIR/$f"; exit 1; }
+            done
+          } 2>&1 | tee logs/0-input.log
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install system packages
+        timeout-minutes: 15
+        run: |
+          {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              ffmpeg xvfb xauth libgl-dev libegl-dev libgl1-mesa-dri
+          } 2>&1 | tee logs/1-apt.log
+
+      - name: Install Python packages
+        timeout-minutes: 15
+        run: |
+          {
+            python -m pip install --retries 5 --upgrade pip
+            python -m pip install --retries 5 -r requirements.txt
+            python -m pip check
+            python -m pip freeze
+          } 2>&1 | tee logs/2-pip.log
+
+      - name: Engine doctor
+        timeout-minutes: 5
+        run: |
+          xvfb-run -a -s "-screen 0 1280x1024x24" python -m engine doctor 2>&1 | tee logs/3-doctor.log
+
+      - name: Render
+        timeout-minutes: 90
+        run: |
+          rm -rf "$SCENE_DIR/out"
+          xvfb-run -a -s "-screen 0 1280x1024x24" \
+            python -m engine render "$SCENE_DIR" --quality "$QUALITY" 2>&1 | tee logs/4-render.log
+
+      - name: Verify MP4
+        timeout-minutes: 10
+        run: |
+          {
+            mapfile -t videos < <(find "$SCENE_DIR/out" -type f -name "$QUALITY.mp4")
+            [ "${#videos[@]}" -gt 0 ] || { echo "No MP4 was produced"; exit 1; }
+            for v in "${videos[@]}"; do
+              [ -s "$v" ] || { echo "Empty file: $v"; exit 1; }
+              ffprobe -v error -show_entries stream=codec_name,width,height,nb_frames:format=duration,size "$v"
+              ffmpeg -v error -xerror -i "$v" -map 0:v:0 -map 0:a:0 -f null -
+              echo "VERIFIED: $v"
+            done
+          } 2>&1 | tee logs/5-verify.log
+
+      - name: Upload video
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: video-${{ inputs.quality }}-${{ github.run_number }}
+          path: ${{ inputs.scene_dir }}/out/**/${{ inputs.quality }}.mp4
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: logs-${{ github.run_number }}
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 7
